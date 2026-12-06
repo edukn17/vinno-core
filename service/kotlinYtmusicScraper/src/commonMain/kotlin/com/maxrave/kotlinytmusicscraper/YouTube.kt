@@ -1450,6 +1450,7 @@ class YouTube {
         videoId: String,
         tempRes: PlayerResponse,
         preferredAudioLanguage: String? = null,
+        prefetchedStreams: List<Pair<Int, String>>? = null,
     ): PlayerResponse? {
         val listUrlSig = mutableListOf<String>()
         var decodedSigResponse: PlayerResponse?
@@ -1460,7 +1461,7 @@ class YouTube {
         } else {
             sigResponse = tempRes
         }
-        val streamsList = ytMusic.getNewPipePlayer(videoId).orderByAudioTrack(preferredAudioLanguage)
+        val streamsList = (prefetchedStreams ?: ytMusic.getNewPipePlayer(videoId)).orderByAudioTrack(preferredAudioLanguage)
         if (streamsList.isEmpty()) return null
 
         decodedSigResponse =
@@ -1634,76 +1635,90 @@ class YouTube {
                     }.joinToString("")
 
             var decodedSigResponse: PlayerResponse? = null
-            val tempRes =
-                ytMusic
-                    .player(
-                        WEB_REMIX,
-                        videoId,
-                        playlistId,
-                        cpn,
-                        signatureTimestamp =
-                            run {
-                                val today = Clock.System.todayIn(TimeZone.UTC)
-                                val epoch =
-                                    Instant
-                                        .fromEpochSeconds(0)
-                                        .toLocalDateTime(TimeZone.UTC)
-                                        .date
-                                epoch.daysUntil(today)
-                            },
-                    ).body<PlayerResponse>()
-                    .let {
-                        val fexp =
-                            it.streamingData
-                                ?.serverAbrStreamingUrl
-                                ?.toKmpUri()
-                                ?.getQueryParameter("fexp")
-                        val playbackTracking = it.playbackTracking
-                        it.copy(
-                            playbackTracking =
-                                playbackTracking?.copy(
-                                    atrUrl =
-                                        playbackTracking.atrUrl?.copy(
-                                            baseUrl =
-                                                playbackTracking.atrUrl.baseUrl
-                                                    ?.toKmpUri()
-                                                    ?.buildUpon()
-                                                    ?.apply {
-                                                        if (fexp != null) {
-                                                            appendQueryParameter("fexp", fexp)
-                                                        }
-                                                    }?.build()
-                                                    ?.toString(),
+            val (tempRes, prefetchedStreams) =
+                coroutineScope {
+                    val streamsDeferred =
+                        async(Dispatchers.IO) {
+                            runCatching { ytMusic.getNewPipePlayer(videoId) }.getOrNull()
+                        }
+                    val webRemixRes =
+                        ytMusic
+                            .player(
+                                WEB_REMIX,
+                                videoId,
+                                playlistId,
+                                cpn,
+                                signatureTimestamp =
+                                    run {
+                                        val today = Clock.System.todayIn(TimeZone.UTC)
+                                        val epoch =
+                                            Instant
+                                                .fromEpochSeconds(0)
+                                                .toLocalDateTime(TimeZone.UTC)
+                                                .date
+                                        epoch.daysUntil(today)
+                                    },
+                            ).body<PlayerResponse>()
+                            .let {
+                                val fexp =
+                                    it.streamingData
+                                        ?.serverAbrStreamingUrl
+                                        ?.toKmpUri()
+                                        ?.getQueryParameter("fexp")
+                                val playbackTracking = it.playbackTracking
+                                it.copy(
+                                    playbackTracking =
+                                        playbackTracking?.copy(
+                                            atrUrl =
+                                                playbackTracking.atrUrl?.copy(
+                                                    baseUrl =
+                                                        playbackTracking.atrUrl.baseUrl
+                                                            ?.toKmpUri()
+                                                            ?.buildUpon()
+                                                            ?.apply {
+                                                                if (fexp != null) {
+                                                                    appendQueryParameter("fexp", fexp)
+                                                                }
+                                                            }?.build()
+                                                            ?.toString(),
+                                                ),
+                                            videostatsPlaybackUrl =
+                                                playbackTracking.videostatsPlaybackUrl?.copy(
+                                                    baseUrl =
+                                                        playbackTracking.videostatsPlaybackUrl.baseUrl
+                                                            ?.toKmpUri()
+                                                            ?.buildUpon()
+                                                            ?.apply {
+                                                                if (fexp != null) {
+                                                                    appendQueryParameter("fexp", fexp)
+                                                                }
+                                                            }?.build()
+                                                            ?.toString(),
+                                                ),
+                                            videostatsWatchtimeUrl =
+                                                playbackTracking.videostatsWatchtimeUrl?.copy(
+                                                    baseUrl =
+                                                        playbackTracking.videostatsWatchtimeUrl.baseUrl
+                                                            ?.toKmpUri()
+                                                            ?.buildUpon()
+                                                            ?.apply {
+                                                                if (fexp != null) {
+                                                                    appendQueryParameter("fexp", fexp)
+                                                                }
+                                                            }?.build()
+                                                            ?.toString(),
+                                                ),
                                         ),
-                                    videostatsPlaybackUrl =
-                                        playbackTracking.videostatsPlaybackUrl?.copy(
-                                            baseUrl =
-                                                playbackTracking.videostatsPlaybackUrl.baseUrl
-                                                    ?.toKmpUri()
-                                                    ?.buildUpon()
-                                                    ?.apply {
-                                                        if (fexp != null) {
-                                                            appendQueryParameter("fexp", fexp)
-                                                        }
-                                                    }?.build()
-                                                    ?.toString(),
-                                        ),
-                                    videostatsWatchtimeUrl =
-                                        playbackTracking.videostatsWatchtimeUrl?.copy(
-                                            baseUrl =
-                                                playbackTracking.videostatsWatchtimeUrl.baseUrl
-                                                    ?.toKmpUri()
-                                                    ?.buildUpon()
-                                                    ?.apply {
-                                                        if (fexp != null) {
-                                                            appendQueryParameter("fexp", fexp)
-                                                        }
-                                                    }?.build()
-                                                    ?.toString(),
-                                        ),
-                                ),
-                        )
+                                )
+                            }
+
+                    if (webRemixRes.videoDetails?.isLive == true || webRemixRes.playabilityStatus.status != "OK") {
+                        streamsDeferred.cancel()
+                        webRemixRes to null
+                    } else {
+                        webRemixRes to streamsDeferred.await()
                     }
+                }
 
             // A live broadcast has no fixed-length formats to decode: it plays from one HLS
             // playlist. videoDetails is present even on a response this client was refused, so the
@@ -1718,7 +1733,7 @@ class YouTube {
                 return@runCatching Triple(cpn, tempRes.asLiveStream(liveHlsUrl), MediaType.Video)
             }
 
-            val response = newPipePlayer(videoId, tempRes, preferredAudioLanguage)
+            val response = newPipePlayer(videoId, tempRes, preferredAudioLanguage, prefetchedStreams)
             if (response != null) {
                 decodedSigResponse = response
                 Logger.d(TAG, "YouTube Player found URL")
