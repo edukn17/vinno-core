@@ -19,6 +19,7 @@ actual class Extractor {
     private var newPipeDownloader = NewPipeDownloaderImpl(proxy = null)
     private var braveNewPipeDownloader = BraveNewPipeDownloaderImpl(proxy = null)
     private val faradayDecoder = FaradayJsDecoder()
+    private val pipePipeLock = Any()
 
     actual fun init() {
         NewPipe.init(newPipeDownloader)
@@ -38,23 +39,27 @@ actual class Extractor {
         // 403 used to skip straight to BravePipe. Driving the two as separate attempts is what
         // stops that jump.
 
-        // Tier 1 — ciphers solved locally.
-        // Re-registered every time: PipePipe drops the local decoder for good the first time it
-        // throws, and the getter is package-private so its state cannot be read from here. Setting
-        // it again turns "disabled forever" into "skipped for one track".
-        YoutubeApiDecoder.setLocalDecoder(faradayDecoder)
-        pipePipeStreams(videoId, LOCAL_TIER)?.let { return it }
+        // Tier 1 & Tier 2 share PipePipe's process-wide static YoutubeApiDecoder.localDecoder,
+        // so serialize them to prevent concurrent extractions from clobbering each other's tier.
+        synchronized(pipePipeLock) {
+            // Tier 1 — ciphers solved locally.
+            // Re-registered every time: PipePipe drops the local decoder for good the first time it
+            // throws, and the getter is package-private so its state cannot be read from here. Setting
+            // it again turns "disabled forever" into "skipped for one track".
+            YoutubeApiDecoder.setLocalDecoder(faradayDecoder)
+            pipePipeStreams(videoId, LOCAL_TIER)?.let { return it }
 
-        // Tier 2 — same extractor with no local decoder at all, so every challenge is solved at
-        // api.pipepipe.dev. This is the tier a 403 from tier 1 must reach.
-        //
-        // Clearing it is what `setLocalDecoder(null)` does: both call sites read the field and
-        // null-check it before use — `decodeBatch` and `getPlayerMetadata` each branch straight to
-        // the API path when it is absent (verified in the bytecode of the pinned f8982ca9e7 jar).
-        // PipePipe's own `disableLocalDecoder` does exactly this but is private, which is why it
-        // cannot simply be called from here.
-        YoutubeApiDecoder.setLocalDecoder(null)
-        pipePipeStreams(videoId, REMOTE_TIER)?.let { return it }
+            // Tier 2 — same extractor with no local decoder at all, so every challenge is solved at
+            // api.pipepipe.dev. This is the tier a 403 from tier 1 must reach.
+            //
+            // Clearing it is what `setLocalDecoder(null)` does: both call sites read the field and
+            // null-check it before use — `decodeBatch` and `getPlayerMetadata` each branch straight to
+            // the API path when it is absent (verified in the bytecode of the pinned f8982ca9e7 jar).
+            // PipePipe's own `disableLocalDecoder` does exactly this but is private, which is why it
+            // cannot simply be called from here.
+            YoutubeApiDecoder.setLocalDecoder(null)
+            pipePipeStreams(videoId, REMOTE_TIER)?.let { return it }
+        }
 
         // Tier 3 — a different extractor entirely.
         return braveStreams(videoId)
@@ -62,10 +67,12 @@ actual class Extractor {
 
     actual fun liveHlsUrl(videoId: String): String? {
         // The same three tiers as newPipePlayer, in the same order and for the same reasons.
-        YoutubeApiDecoder.setLocalDecoder(faradayDecoder)
-        pipePipeLiveHlsUrl(videoId, LOCAL_TIER)?.let { return it }
-        YoutubeApiDecoder.setLocalDecoder(null)
-        pipePipeLiveHlsUrl(videoId, REMOTE_TIER)?.let { return it }
+        synchronized(pipePipeLock) {
+            YoutubeApiDecoder.setLocalDecoder(faradayDecoder)
+            pipePipeLiveHlsUrl(videoId, LOCAL_TIER)?.let { return it }
+            YoutubeApiDecoder.setLocalDecoder(null)
+            pipePipeLiveHlsUrl(videoId, REMOTE_TIER)?.let { return it }
+        }
         return braveLiveHlsUrl(videoId)
     }
 

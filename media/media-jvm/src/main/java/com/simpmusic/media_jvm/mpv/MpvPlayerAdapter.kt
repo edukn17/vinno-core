@@ -15,7 +15,9 @@ import com.maxrave.domain.mediaservice.automix.TransitionPlan
 import com.maxrave.domain.mediaservice.automix.TransitionPlanner
 import com.maxrave.domain.data.player.PlayerConstants
 import com.maxrave.domain.data.player.PlayerError
+import com.maxrave.domain.extension.isBefore
 import com.maxrave.domain.extension.isVideo
+import com.maxrave.domain.extension.now
 import com.maxrave.domain.manager.DataStoreManager
 import com.maxrave.domain.mediaservice.player.BassEnvelope
 import com.maxrave.domain.mediaservice.player.MediaPlayerInterface
@@ -216,7 +218,20 @@ class MpvPlayerAdapter(
         val player: MpvPlayer,
         val mediaItem: GenericMediaItem,
         val source: PlayableSource,
+        val createdAtMs: Long = System.currentTimeMillis(),
     )
+
+    private fun takeFreshPrecache(videoId: String): PrecachedPlayer? {
+        val cached = precachedPlayers.remove(videoId) ?: return null
+        val isRemote = cached.source.url.startsWith("http", ignoreCase = true)
+        val ageMs = System.currentTimeMillis() - cached.createdAtMs
+        if (isRemote && ageMs > PRECACHE_MAX_AGE_MS) {
+            Logger.w(TAG, "Discarding stale precache for $videoId (age=${ageMs / 1000}s)")
+            cleanupPlayerInternal(cached.player)
+            return null
+        }
+        return cached
+    }
 
     private val precachedPlayers = ConcurrentHashMap<String, PrecachedPlayer>()
     private var precacheEnabled = true
@@ -1498,7 +1513,10 @@ class MpvPlayerAdapter(
      * JvmMediaPlayerHandlerImpl uses thread-safe StateFlow updates
      * and contains runBlocking calls that would deadlock on Main.
      */
-    private fun transitionToState(newState: InternalState) {
+    private fun transitionToState(
+        newState: InternalState,
+        error: PlayerError? = null,
+    ) {
         if (internalState == newState) return
 
         val oldState = internalState
@@ -1565,15 +1583,14 @@ class MpvPlayerAdapter(
             InternalState.ERROR -> {
                 listeners.forEach { it.onPlaybackStateChanged(PlayerConstants.STATE_IDLE) }
                 listeners.forEach { it.onIsPlayingChanged(false) }
-                listeners.forEach {
-                    it.onPlayerError(
-                        PlayerError(
+                val playerError =
+                    error
+                        ?: PlayerError(
                             errorCode = 403,
                             errorCodeName = "ERROR_UNKNOWN",
                             message = "Can not extract playable URL or playback error",
-                        ),
-                    )
-                }
+                        )
+                listeners.forEach { it.onPlayerError(playerError) }
             }
         }
     }
@@ -1630,9 +1647,12 @@ class MpvPlayerAdapter(
                     // playlist/index and interfering with the new track load.
                     cleanupEventListenerInternal()
                     stopPositionUpdates()
+                    cachedPosition = startPositionMs.coerceAtLeast(0L)
+                    cachedDuration = 0L
+                    cachedBufferedPosition = 0L
 
                     // Extract URL on IO thread (network), mpv native calls stay on service thread
-                    val cachedPrecache = precachedPlayers.remove(videoId)
+                    val cachedPrecache = takeFreshPrecache(videoId)
                     var resolvedSource: PlayableSource? = null
                     val player =
                         if (cachedPrecache?.player != null) {
@@ -1771,7 +1791,7 @@ class MpvPlayerAdapter(
         val listener =
             object : EightDSyncListener() {
                 override fun finished(player: MpvPlayer) {
-                    Logger.d(TAG, "End of stream reached")
+                    Logger.d(TAG, "End of stream reached (pos=${cachedPosition}ms, dur=${cachedDuration}ms)")
                     coroutineScope.launch {
                         // Ignore events from a player that is no longer current
                         if (currentPlayer !== player) {
@@ -1782,6 +1802,22 @@ class MpvPlayerAdapter(
                         // Ignore it - the crossfade is already handling the transition.
                         if (isCrossfading) {
                             Logger.d(TAG, "Ignoring finished() during crossfade (old player ended)")
+                            return@launch
+                        }
+                        val currentVideoId = playlist.getOrNull(localCurrentMediaItemIndex)?.mediaId
+                        val resumePositionMs = cachedPosition
+                        val isPrematureEof =
+                            currentVideoId != null &&
+                                !isCurrentTrackLive() &&
+                                cachedDuration > PREMATURE_EOF_MIN_DURATION_MS &&
+                                resumePositionMs in 1L..(cachedDuration - PREMATURE_EOF_MARGIN_MS)
+                        if (isPrematureEof &&
+                            retryCurrentTrackInternal(
+                                currentVideoId,
+                                resumePositionMs,
+                                "Premature EOF at ${resumePositionMs}ms/${cachedDuration}ms",
+                            )
+                        ) {
                             return@launch
                         }
                         transitionToState(InternalState.ENDED)
@@ -1807,27 +1843,8 @@ class MpvPlayerAdapter(
                         }
                         val currentVideoId = playlist.getOrNull(localCurrentMediaItemIndex)?.mediaId
                         if (currentVideoId != null) {
-                            // Reset retry count for new track
-                            if (retryVideoId != currentVideoId) {
-                                retryVideoId = currentVideoId
-                                retryCount = 0
-                            }
-                            if (retryCount < maxRetryCount) {
-                                retryCount++
-                                Logger.w(TAG, "Retrying playback (attempt $retryCount/$maxRetryCount) for $currentVideoId")
-                                try {
-                                    // Invalidate cached format so fresh URL is fetched
-                                    streamRepository.invalidateFormat(currentVideoId)
-                                    streamRepository.invalidateFormat("${MERGING_DATA_TYPE.VIDEO}$currentVideoId")
-                                    // Evict stale precache
-                                    precachedPlayers.remove(currentVideoId)?.player?.release()
-                                    // Reload the track
-                                    loadAndPlayTrackInternal(localCurrentMediaItemIndex, 0L, shouldPlay = true)
-                                    return@launch
-                                } catch (e: Exception) {
-                                    if (e is CancellationException) throw e
-                                    Logger.e(TAG, "Retry failed: ${e.message}", e)
-                                }
+                            if (retryCurrentTrackInternal(currentVideoId, cachedPosition, "mpv playback error")) {
+                                return@launch
                             }
                             Logger.e(TAG, "Max retries ($maxRetryCount) exhausted for $currentVideoId")
                         }
@@ -1837,8 +1854,7 @@ class MpvPlayerAdapter(
                                 errorCodeName = "MPV_ERROR",
                                 message = "Playback error",
                             )
-                        listeners.forEach { it.onPlayerError(error) }
-                        transitionToState(InternalState.ERROR)
+                        transitionToState(InternalState.ERROR, error)
                     }
                 }
 
@@ -1919,6 +1935,41 @@ class MpvPlayerAdapter(
             }
 
         player.setEventListener(listener)
+    }
+
+    /**
+     * Invalidate cached URLs and reload the current track at [resumePositionMs] when mpv hits an
+     * error or a premature EOF (e.g. an expired YouTube URL mid-stream).
+     */
+    private suspend fun retryCurrentTrackInternal(
+        currentVideoId: String,
+        resumePositionMs: Long,
+        reason: String,
+    ): Boolean {
+        if (retryVideoId != currentVideoId) {
+            retryVideoId = currentVideoId
+            retryCount = 0
+        }
+        if (retryCount >= maxRetryCount) {
+            return false
+        }
+        retryCount++
+        Logger.w(TAG, "$reason — retrying playback (attempt $retryCount/$maxRetryCount) for $currentVideoId at ${resumePositionMs}ms")
+        return try {
+            streamRepository.invalidateFormat(currentVideoId)
+            streamRepository.invalidateFormat("${MERGING_DATA_TYPE.VIDEO}$currentVideoId")
+            precachedPlayers.remove(currentVideoId)?.player?.release()
+            loadAndPlayTrackInternal(
+                localCurrentMediaItemIndex,
+                resumePositionMs.coerceAtLeast(0L),
+                shouldPlay = true,
+            )
+            true
+        } catch (e: Exception) {
+            if (e is CancellationException) throw e
+            Logger.e(TAG, "Retry failed: ${e.message}", e)
+            false
+        }
     }
 
     /**
@@ -2124,7 +2175,7 @@ class MpvPlayerAdapter(
                     val incomingStartMs = plan?.incomingStartMs ?: 0L
 
                     // Extract URL on IO thread (network), mpv native calls stay on service thread
-                    val cachedPrecache = precachedPlayers.remove(nextVideoId)
+                    val cachedPrecache = takeFreshPrecache(nextVideoId)
                     val nextPlayer: MpvPlayer? =
                         if (cachedPrecache?.player != null) {
                             Logger.d(TAG, "Using precached player for crossfade")
@@ -2778,6 +2829,13 @@ class MpvPlayerAdapter(
     }
 
     companion object {
+        /** Max age of a precached remote mpv handle before its YouTube URL is treated as stale. */
+        private const val PRECACHE_MAX_AGE_MS = 3L * 60 * 60 * 1000L
+
+        /** Minimum track duration and remaining gap required to classify an EOF as premature. */
+        private const val PREMATURE_EOF_MIN_DURATION_MS = 15_000L
+        private const val PREMATURE_EOF_MARGIN_MS = 5_000L
+
         /** Floor for the shortest track worth crossfading, in ms. */
         private const val MIN_CROSSFADE_TRACK_MS = 20_000L
 
@@ -3400,6 +3458,10 @@ class MpvPlayerAdapter(
 
         // Try new format API (returns both audio and video URLs)
         streamRepository.getNewFormat(videoId).lastOrNull()?.let { format ->
+            if (format.expiredTime.isBefore(now())) {
+                Logger.d(TAG, "Cached format for $videoId is expired (${format.expiredTime}), extracting fresh URL")
+                return@let
+            }
             val audioUrl = format.audioUrl
             val videoUrl = format.videoUrl
 

@@ -135,8 +135,12 @@ internal class SimpleMediaService :
         super.onUpdateNotification(session, startInForegroundRequired)
     }
 
+    private var isReleased = false
+
     @UnstableApi
     fun release() {
+        if (isReleased) return
+        isReleased = true
         Logger.w("Service", "Starting release process")
         runBlocking {
             try {
@@ -159,11 +163,9 @@ internal class SimpleMediaService :
 
     @UnstableApi
     override fun onDestroy() {
-        super.onDestroy()
         Logger.w("Service", "Simple Media Service Destroyed")
-        if (simpleMediaServiceHandler.shouldReleaseOnTaskRemoved()) {
-            release()
-        }
+        release()
+        super.onDestroy()
     }
 
     override fun onTrimMemory(level: Int) {
@@ -174,11 +176,10 @@ internal class SimpleMediaService :
     @UnstableApi
     override fun onTaskRemoved(rootIntent: Intent?) {
         Logger.w("Service", "Simple Media Service Task Removed")
-        if (simpleMediaServiceHandler.shouldReleaseOnTaskRemoved()) {
-            release()
-            super.onTaskRemoved(rootIntent)
-            exitProcess(0)
-        }
+        release()
+        stopSelf()
+        super.onTaskRemoved(rootIntent)
+        exitProcess(0)
     }
 
     // Can't inject by Koin because it depend on service

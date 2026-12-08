@@ -104,6 +104,7 @@ import io.ktor.client.engine.http
 import io.ktor.client.statement.bodyAsText
 import io.ktor.http.URLBuilder
 import io.ktor.http.parseQueryString
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.IO
 import kotlinx.coroutines.async
@@ -1639,7 +1640,9 @@ class YouTube {
                 coroutineScope {
                     val streamsDeferred =
                         async(Dispatchers.IO) {
-                            runCatching { ytMusic.getNewPipePlayer(videoId) }.getOrNull()
+                            runCatching { ytMusic.getNewPipePlayer(videoId) }
+                                .onFailure { if (it is CancellationException) throw it }
+                                .getOrNull()
                         }
                     val webRemixRes =
                         ytMusic
@@ -1756,6 +1759,8 @@ class YouTube {
                 ),
                 thumbnails,
             )
+        }.onFailure {
+            if (it is CancellationException) throw it
         }
 
     suspend fun updateWatchTime(
